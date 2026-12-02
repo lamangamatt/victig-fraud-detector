@@ -541,6 +541,8 @@ class DocumentAnalyzer:
                 results['math_validation'] = self._validate_w2_math(text, results['extracted_data'])
                 # NEW 2026-07-03: W-2 forgery formatting checks (Myssy Clayson sample)
                 self._check_w2_formatting(text, results['extracted_data'])
+                # NEW 2026-12-02: form grid geometry (Myssy -- skewed/missing borders W-2)
+                self._check_form_line_geometry(file_path)
             elif doc_type == "1099":
                 # NEW: 1099 specific validation
                 results['math_validation'] = self._validate_1099(text, results['extracted_data'])
@@ -1719,6 +1721,105 @@ class DocumentAnalyzer:
         self._check_multiple_w2_on_page(text)
         self._check_low_wages_with_withholding(text, data)
         self._check_missing_box15_state_id(text, data)
+        self._check_w2_omb_number(text)
+
+    def _check_w2_omb_number(self, text: str):
+        """Flag a W-2 whose printed OMB control number is not 1545-0008.
+
+        Added 2026-12-02 after Myssy Clayson forwarded a structurally broken W-2
+        (missing borders, skewed box lines) that printed "OMB No. 1545-0029" --
+        the control number for Form 941, not Form W-2.  Genuine W-2s (IRS and
+        Pub. 1141 substitute forms alike) print "OMB No. 1545-0008".  Four other
+        W-2s from earlier review batches in our archive carry the same wrong
+        1545-0029, consistent with a shared forgery template.
+
+        Fires only when at least one OMB number is printed AND none of them is
+        1545-0008 (multi-copy layouts repeat the correct number; any correct
+        occurrence suppresses the flag).  No OMB text at all (e.g. rasterized
+        scans with no text layer) is not flagged by this check.
+        """
+        ombs = set(re.findall(r'OMB\s*No\.?\s*:?\s*(\d{4}-\d{4})\b', text))
+        if not ombs or '1545-0008' in ombs:
+            return
+        found = ', '.join(sorted(ombs))
+        self._add_flag(
+            'Wrong OMB Control Number for a W-2',
+            f'The form prints "OMB No. {found}", but every genuine Form W-2 (including '
+            f'payroll-software substitute forms) prints OMB No. 1545-0008. 1545-0029 is the '
+            f'control number of Form 941 (the employer quarterly return). A W-2 carrying a '
+            f'different form\'s OMB number is a strong reason to review how the document was '
+            f'produced; the same wrong number has appeared on several previously reviewed W-2s, '
+            f'consistent with a shared template.',
+            'critical',
+            35
+        )
+
+    def _check_form_line_geometry(self, file_path: str):
+        """Flag a vector-PDF tax form whose ruled lines are not axis-aligned.
+
+        Added 2026-12-02 after Myssy Clayson forwarded a W-2 with several missing
+        box borders and border lines drawn at a slant, visually forming triangular
+        wedges across the form.  A genuine form grid (IRS or payroll-software
+        substitute) is drawn with horizontal and vertical strokes; that sample's
+        page 1 contained 100 slanted segments out of 274 (36%).  Every other
+        vector W-2 in our review archive measures ZERO slanted segments, so the
+        thresholds below (>= 8 slanted AND >= 5% of segments) separate cleanly.
+
+        Only applies to PDFs with vector line drawings: rasterized scans and
+        photos have no drawings and are skipped (no flag either way).  Short
+        strokes (< 25 pt, e.g. check marks or signature art) are ignored, and
+        slant must exceed 5 degrees so nothing in a normal form grid counts.
+        """
+        if not file_path.lower().endswith('.pdf') or fitz is None:
+            return
+        import math as _math
+        try:
+            doc = fitz.open(file_path)
+        except Exception:
+            return
+        total = skewed = 0
+        worst_page = -1
+        worst = (0, 0)
+        try:
+            for pno, page in enumerate(doc):
+                p_total = p_skewed = 0
+                try:
+                    drawings = page.get_drawings()
+                except Exception:
+                    continue
+                for d in drawings:
+                    for item in d.get('items', []):
+                        if item[0] != 'l':
+                            continue
+                        p1, p2 = item[1], item[2]
+                        length = _math.hypot(p2.x - p1.x, p2.y - p1.y)
+                        if length < 25:
+                            continue
+                        ang = abs(_math.degrees(_math.atan2(p2.y - p1.y, p2.x - p1.x))) % 180
+                        off_axis = min(ang, abs(ang - 90), abs(ang - 180))
+                        p_total += 1
+                        if 5 <= off_axis <= 85:
+                            p_skewed += 1
+                total += p_total
+                skewed += p_skewed
+                if p_skewed > worst[1]:
+                    worst_page, worst = pno + 1, (p_total, p_skewed)
+        finally:
+            doc.close()
+        if total == 0:
+            return
+        ratio = skewed / total
+        if skewed >= 8 and ratio >= 0.05:
+            self._add_flag(
+                'Misaligned Form Lines (Broken Form Grid)',
+                f'{skewed} of {total} ruled line segments ({ratio:.0%}) are drawn at a slant '
+                f'(worst page: {worst_page}). A genuine W-2 grid is drawn with horizontal and '
+                f'vertical strokes only; slanted or partially missing borders that form wedge/'
+                f'triangle shapes indicate the form layout was rebuilt or damaged during editing '
+                f'rather than produced by payroll software.',
+                'critical',
+                35
+            )
 
     def _check_w2_decimal_formatting(self, text: str, data: Dict):
         """Flag W-2 monetary fields that lack IRS-required two-digit cents (.dd).
