@@ -107,6 +107,19 @@ class DocumentAnalyzer:
     # Suspicious creation tools - weighted by risk
     # Scores reduced 2026-05-21 to reduce false positives from common legitimate scenarios
     SUSPICIOUS_CREATORS = {
+        # Very high risk - headless browsers used by pay stub generator sites
+        # (e.g. PayStubFast, ThePayStubs, StubCreator, Real Check Stubs).
+        # No legitimate payroll system generates PDFs via a headless browser;
+        # this is a near-definitive sign of a web-based pay stub generator.
+        # 2026-12-07 (Myssy Clayson, file 2837543, Amber Anderson / PayStubFast).
+        'headlesschrome': ('Headless Chrome (pay stub generator)', 55),
+        'headless chrome': ('Headless Chrome (pay stub generator)', 55),
+        'skia/pdf': ('Skia/PDF via Headless Browser', 45),   # Chrome/Chromium PDF engine
+        'pdf vue': ('PDF Vue (pay stub generator platform)', 50),
+        'paystub': ('Pay Stub Generator Software', 55),
+        'stubcreator': ('StubCreator (pay stub generator)', 55),
+        'thepaystubs': ('ThePayStubs (pay stub generator)', 55),
+        'realcheckstubs': ('Real Check Stubs (pay stub generator)', 55),
         # High risk - image editors (these are genuinely suspicious)
         'photoshop': ('Adobe Photoshop', 45),
         'gimp': ('GIMP', 40),
@@ -995,8 +1008,30 @@ class DocumentAnalyzer:
                     return
         
         # Check for suspicious editing tools
+        # 2026-12-07: suppress headless-browser / Skia/PDF flags for legitimate
+        # payroll-portal prints (Dayforce, ADP, etc. print via Chrome to PDF).
+        # The title check reuses _has_legitimate_producer's title regex.
+        title = (self._metadata or {}).get('title', '') or ''
+        is_legit_portal_print = (
+            self._has_legitimate_producer() or
+            bool(self._PAYROLL_PORTAL_TITLE_RE.search(title.lower()))
+        )
         for tool_key, (tool_name, score) in self.SUSPICIOUS_CREATORS.items():
-            if tool_key in combined:
+            if tool_key not in combined:
+                continue
+            # Suppress the headless-browser flags when the document title or
+            # creator field identifies a known payroll portal (Dayforce etc.)
+            headless_keys = {'headlesschrome', 'headless chrome', 'skia/pdf'}
+            if tool_key in headless_keys and is_legit_portal_print:
+                self._add_flag(
+                    'Portal-Printed Document',
+                    f'Document was generated via a web browser (Headless Chrome / Skia/PDF), '
+                    f'consistent with a staff member printing from a recognized payroll portal '
+                    f'(e.g. Dayforce, ADP, Paychex). Not treating as a fraud signal.',
+                    'info', 0
+                )
+                return
+            if True:
                 # Reduce penalty if redactions detected but tool not in whitelist
                 if self.redactions_detected:
                     adjusted_score = max(5, score // 3)  # Reduce to 1/3, minimum 5
